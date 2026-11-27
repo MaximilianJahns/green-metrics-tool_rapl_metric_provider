@@ -13,6 +13,7 @@ import base64
 import subprocess
 import json
 import os
+import stat
 import time
 import importlib
 import re
@@ -365,11 +366,21 @@ class ScenarioRunner:
             path.mkdir(parents=False, exist_ok=False)
             return
 
+        # Windows cannot delete read-only files (e.g. git pack files under .git/objects/pack),
+        # so clear the read-only flag and retry once
+        def _force_writable(func, target, _exc):
+            os.chmod(target, stat.S_IWRITE)
+            func(target)
+
         for child in path.iterdir():
             if child.is_symlink() or not child.is_dir():
-                child.unlink()
+                try:
+                    child.unlink()
+                except PermissionError:
+                    os.chmod(child, stat.S_IWRITE)
+                    child.unlink()
             else:
-                shutil.rmtree(child, ignore_errors=False)
+                shutil.rmtree(child, onexc=_force_writable)
 
 
     # Writes a secret to a predictable path under the (world-traversable) tmp dir without ever
