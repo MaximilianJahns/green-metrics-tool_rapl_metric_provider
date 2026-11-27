@@ -5,6 +5,7 @@ gmt_dataset.py - turns GMT runs into a windowed training table for train_nn.py (
 One row = one time window (default 1 s) of one run:
   identifiers : run_id, machine_id, machine, scenario, benchmark, dbms, branch, phase, t_s
   features    : cpu_util_pct, cpu_freq_mhz, temp, mem_used_bytes, disk_read_b, disk_write_b, net_b,
+                core_util_max_pct, core_util_std_pct, cores_active (per-core provider, e.g. Windows ntapi),
                 container_cpu_util_pct   (missing on a machine -> empty)
   targets     : psu_energy_j (AC at the plug), rapl_cpu_j (package), rapl_mem_j (DRAM)
   context     : window_s, baseline_psu_w, baseline_rapl_cpu_w, baseline_rapl_mem_w
@@ -45,6 +46,9 @@ METRIC_MAP = [
     (r"^memory_energy_rapl_(msr|emi|scaphandre)_component$", "rapl_mem_j", "sum_uj"),
     (r"^cpu_utilization_(procfs|win32|mach|cgroup)_system$", "cpu_util_pct", "mean_ratio"),
     (r"^cpu_utilization_cgroup_container$", "container_cpu_util_pct", "mean_ratio_sum_details"),
+    # per-core utilization (Windows ntapi provider): how the load is spread over the cores.
+    # One core busy at high boost clock costs more power per % of system utilization than many half-busy cores.
+    (r"^cpu_utilization_(ntapi|procfs)_core$", "core_util_max_pct", "core_stats"),
     (r"^cpu_frequency_msr_core$", "cpu_freq_mhz", "mean_hz_over_details"),
     (r"^lmsensors_temperature_component$", "temp", "mean_over_details"),
     (r"^memory_used_(procfs|cgroup)_system$", "mem_used_bytes", "mean"),
@@ -61,6 +65,9 @@ SOURCE_RANK = ["_msr_", "_emi_", "_scaphandre_", "procfs_system", "win32_system"
 
 FEATURES = ["cpu_util_pct", "container_cpu_util_pct", "cpu_freq_mhz", "temp", "mem_used_bytes",
             "disk_read_b", "disk_write_b", "net_b"]
+# derived from the per-core metric (column core_util_max_pct, aggregation core_stats)
+CORE_FEATURES = ["core_util_max_pct", "core_util_std_pct", "cores_active"]
+FEATURES += CORE_FEATURES
 TARGETS = ["psu_energy_j", "rapl_cpu_j", "rapl_mem_j"]
 ID_COLS = ["run_id", "machine_id", "machine", "scenario", "benchmark", "dbms", "branch", "phase", "t_s"]
 CTX = ["window_s", "baseline_psu_w", "baseline_rapl_cpu_w", "baseline_rapl_mem_w"]
@@ -163,6 +170,8 @@ def build_rows(run, meas, window_s, keep_phases):
     for detail, t, metric, value, unit in meas:
         if metric not in metric_to or value is None:
             continue
+        if metric_to[metric][1] == "core_stats" and not re.fullmatch(r"core_\d+", str(detail)):
+            continue  # skip core_N_dpc / core_N_interrupt
         if not any(s <= t < e for _, s, e in keep):
             continue
         col, _ = metric_to[metric]
@@ -188,6 +197,12 @@ def build_rows(run, meas, window_s, keep_phases):
         if agg == "mean_over_details":
             means = [sum(v) / len(v) for v in per_detail.values()]
             return sum(means) / len(means)
+        if agg == "core_stats":
+            means = [sum(v) / len(v) / 100.0 for v in per_detail.values()]  # % per core
+            mu = sum(means) / len(means)
+            return {"core_util_max_pct": max(means),
+                    "core_util_std_pct": math.sqrt(sum((m - mu) ** 2 for m in means) / len(means)),
+                    "cores_active": sum(m >= 50.0 for m in means)}
         if agg == "mean_sum_details":
             return sum(sum(v) / len(v) for v in per_detail.values())
         vals = [x for v in per_detail.values() for x in v]
@@ -199,7 +214,11 @@ def build_rows(run, meas, window_s, keep_phases):
         mid = t0 + (win + 0.5) * w_us
         row = {"t_s": round(win * window_s, 3), "window_s": window_s, "phase": label_phase(mid, spans)}
         for col in chosen:
-            row[col] = agg_val(col, win)
+            v = agg_val(col, win)
+            if isinstance(v, dict):
+                row.update(v)
+            else:
+                row[col] = v
         rows.append(row)
 
     # drop first/last partial windows of every kept top-phase (energy would be truncated)
