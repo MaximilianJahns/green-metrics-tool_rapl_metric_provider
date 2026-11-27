@@ -363,28 +363,55 @@ def gmt_metrics(y_true, y_pred):
 # Calibration to a target machine (GMT extension)
 # A model trained on other machines predicts the energy above baseline ("excess");
 # a short calibration recording of the target machine fits how that maps to the
-# target: offset = baseline only, scale = y_ex ~ k * p, linear = y_ex ~ a * p + b.
+# target: offset = baseline only, scale = y_ex ~ k * p, linear = y_ex ~ a * p + b,
+# cap = min(a * p + b, cap) for machines that run into a power limit (fit per window second).
 # ---------------------------------------------------------------------------
 
-def gmt_fit_calibration(p_ex, y_ex, method):
+def _fit_cap(p, y):
+    """y ~ b + a * min(p, k): linear up to a knee k, flat above it (power-capped laptops).
+    Exact least squares for every knee candidate; cap = b + a * k."""
+    best = None
+    for k in np.unique(np.quantile(p, np.linspace(0.2, 0.99, 80))):
+        x = np.minimum(p, k)
+        if np.ptp(x) < 1e-9:
+            continue
+        a, b = np.polyfit(x, y, 1)
+        if a <= 0:
+            continue
+        sse = float(np.sum((a * x + b - y) ** 2))
+        if best is None or sse < best[0]:
+            best = (sse, float(a), float(b), float(a * k + b))
+    return None if best is None else best[1:]
+
+
+def gmt_fit_calibration(p_ex, y_ex, method, window_s=None):
+    """returns (a, b, cap) in power units (W per window second); cap = inf except for method cap"""
     p_ex = np.asarray(p_ex, dtype=np.float64)
     y_ex = np.asarray(y_ex, dtype=np.float64)
-    if method == "offset" or len(p_ex) < 3:
-        return 1.0, 0.0
+    ws = np.ones_like(p_ex) if window_s is None else np.asarray(window_s, dtype=np.float64)
+    p, y = p_ex / ws, y_ex / ws
+    if method == "offset" or len(p) < 3:
+        return 1.0, 0.0, float("inf")
     if method == "scale":
-        den = float(np.dot(p_ex, p_ex))
-        return (float(np.dot(p_ex, y_ex)) / den if den > 0 else 1.0), 0.0
-    if method == "linear":
-        if np.ptp(p_ex) < 1e-9:
-            return gmt_fit_calibration(p_ex, y_ex, "scale")
-        a, b = np.polyfit(p_ex, y_ex, 1)
-        return float(a), float(b)
+        den = float(np.dot(p, p))
+        return (float(np.dot(p, y)) / den if den > 0 else 1.0), 0.0, float("inf")
+    if method == "linear" or method == "cap":
+        if np.ptp(p) < 1e-9:
+            return gmt_fit_calibration(p_ex, y_ex, "scale", window_s)
+        if method == "cap":
+            fit = _fit_cap(p, y)
+            if fit is not None:
+                return fit
+        a, b = np.polyfit(p, y, 1)
+        return float(a), float(b), float("inf")
     raise ValueError(method)
 
 
-def gmt_apply_calibration(p_ex, coef):
-    a, b = coef
-    return np.clip(a * np.asarray(p_ex, dtype=np.float64) + b, 0.0, None)
+def gmt_apply_calibration(p_ex, coef, window_s=None):
+    a, b, cap = (coef + (float("inf"),))[:3] if len(coef) == 2 else coef
+    p_ex = np.asarray(p_ex, dtype=np.float64)
+    ws = np.ones_like(p_ex) if window_s is None else np.asarray(window_s, dtype=np.float64)
+    return np.clip(np.minimum(a * p_ex / ws + b, cap), 0.0, None) * ws
 
 
 def gmt_pick_calibration(df_run, seconds, strategy, feats, seed=0):
@@ -416,7 +443,7 @@ def gmt_calib_study(df, feats, args, device):
     df["__base_e__"] = df[bcols].sum(axis=1) * df["window_s"]
     seconds = [float(x) for x in args.calib_seconds.split(",")]
     strategies = [x.strip() for x in args.calib_strategy.split(",")]
-    methods = ["offset", "scale", "linear"]
+    methods = ["offset", "scale", "linear", "cap"]
     rows = []
     for g in sorted(df[args.group_col].astype(str).unique()):
         m = df[args.group_col].astype(str) == g
@@ -448,10 +475,10 @@ def gmt_calib_study(df, feats, args, device):
                           "linear": lin.predict(to_arrays(cal, feats, args.log)[0])}
                     for name, p in preds.items():
                         for meth in methods:
-                            coef = gmt_fit_calibration(pc[name], y_cal, meth)
+                            coef = gmt_fit_calibration(pc[name], y_cal, meth, cal["window_s"].to_numpy())
                             rows.append({"target": g, "cal_run": cal_run, "model": name, "method": meth,
-                                         "seconds": sec, "strategy": strat, "a": coef[0], "b": coef[1],
-                                         **gmt_metrics(y, gmt_apply_calibration(p, coef) + base)})
+                                         "seconds": sec, "strategy": strat, "a": coef[0], "b": coef[1], "cap": coef[2],
+                                         **gmt_metrics(y, gmt_apply_calibration(p, coef, d_test["window_s"].to_numpy()) + base)})
     res = pd.DataFrame(rows)
     if res.empty:
         print("no target with >= 2 runs")
@@ -519,13 +546,16 @@ def main_gmt(args):
             for d_ in (dc, df2):
                 d_["__base_e__"] = d_[bcols].sum(axis=1) * d_["window_s"]
             p_cal = gmt_predict_excess(model, scalers, dc, feats, args, device)
-            coef = gmt_fit_calibration(p_cal, (dc["__y_abs__"] - dc["__base_e__"]).to_numpy(), args.calib_method)
+            coef = gmt_fit_calibration(p_cal, (dc["__y_abs__"] - dc["__base_e__"]).to_numpy(), args.calib_method,
+                                       dc["window_s"].to_numpy())
             p2 = gmt_predict_excess(model, scalers, df2, feats, args, device)
-            mlp_cal = gmt_apply_calibration(p2, coef) + df2["__base_e__"].to_numpy()
-            print(f"calibration ({args.calib_method}) from {args.calibrate}: a={coef[0]:.3f} b={coef[1]:.3f}")
+            mlp_cal = gmt_apply_calibration(p2, coef, df2["window_s"].to_numpy()) + df2["__base_e__"].to_numpy()
+            print(f"calibration ({args.calib_method}) from {args.calibrate}: a={coef[0]:.3f} b={coef[1]:.3f} W"
+                  f" cap={coef[2]:.2f} W above baseline")
             print_metrics(f"MLP on {args.predict}, calibrated", y2, mlp_cal)
             results.append({"fold": f"transfer->{args.predict} calibrated", "n_train": len(df), "n_val": len(df2),
-                            "calibration": {"method": args.calib_method, "a": coef[0], "b": coef[1]},
+                            "calibration": {"method": args.calib_method, "a": coef[0], "b": coef[1],
+                                            "cap_w": None if np.isinf(coef[2]) else coef[2]},
                             "mlp": gmt_metrics(y2, mlp_cal), "linear": None})
             mlp = mlp_cal
         print_metrics(f"MLP on {args.predict}", y2, mlp)
@@ -712,7 +742,8 @@ if __name__ == "__main__":
     parser.add_argument("--phases", default="", help="gmt: keep only these phases, e.g. flow or [BASELINE],flow")
     parser.add_argument("--results", default="", help="gmt: write all fold metrics as JSON")
     parser.add_argument("--calibrate", default="", help="gmt: calibration recording of the --predict machine")
-    parser.add_argument("--calib-method", choices=["offset", "scale", "linear"], default="scale")
+    parser.add_argument("--calib-method", choices=["offset", "scale", "linear", "cap"], default="scale",
+                        help="cap = linear up to a power limit, flat above (power-capped laptops)")
     parser.add_argument("--calib-seconds", default="60,120,300,600", help="gmt loo-calib: calibration lengths to test")
     parser.add_argument("--calib-strategy", default="first,spread", help="gmt loo-calib: first = first N s, spread = N s over the load range")
     parser.add_argument("--calib-runs", type=int, default=3, help="gmt loo-calib: target runs tried as calibration run")

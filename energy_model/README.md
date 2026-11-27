@@ -93,11 +93,16 @@ python energy_model\train_nn.py data_machines.csv.gz --format gmt --features cpu
 ```
 
 `--calib-method`: `offset` = only the target's own baseline, `scale` = one factor on the predicted excess
-energy, `linear` = factor and offset.
+energy, `linear` = factor and offset, `cap` = linear up to a power limit and flat above it (fitted per window
+second as `b + a * min(p, knee)`). Use `cap` for laptops and other machines whose CPU runs into a sustained
+power limit: on the Windows test laptop (EMI RAPL) the package power stays at about 17.5 W from roughly 50 %
+CPU on, and `cap` lowers the error on the calibration run from 32 % to 23 % WAPE (linear: 32 %).
 
 **Study on existing data** — `--split loo-calib --group-col machine_id`: every machine is held out once;
 one of its runs serves as calibration (`--calib-runs`, `--calib-seconds 60,120,300,600`,
 `--calib-strategy first,spread`), all its other runs are the test set.
 
-Known limits: DBMS-bench runs on the cluster record only system CPU utilization, CPU frequency and
+Known limits: CPU utilization alone cannot see single-core boost (one core at 100 % costs almost as much
+as all cores at 25 % on the laptop); CPU frequency is not yet available on Windows.
+DBMS-bench runs on the cluster record only system CPU utilization, CPU frequency and
 temperature (no memory/disk/network); `custom_*` work metrics (energy per unit of work) are not exported yet.
