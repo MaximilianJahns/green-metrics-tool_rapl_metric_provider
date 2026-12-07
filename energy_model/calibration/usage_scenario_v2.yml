@@ -1,0 +1,164 @@
+---
+name: Energy model calibration v2 (load steps from rest, core counts, bursts)
+author: HTW Berlin, CASO
+description: >-
+  Every load step starts from a rested CPU so the recording shows turbo bursts above the sustained
+  power limit; adds 1/2/4 busy cores, on/off bursts and one long full-load step. About 25 minutes.
+  Use with gmt_dataset.py and train_nn.py --calibrate.
+
+services:
+  calibration:
+    image: gmt_calibration_stress
+    entrypoint: tail -f /dev/null
+    build:
+      context: .
+
+flow:
+  - name: Idle start
+    container: calibration
+    commands:
+      - type: console
+        command: sleep 90
+        note: baseline of the flow
+
+  - name: Rest before 25 pct
+    container: calibration
+    commands:
+      - type: console
+        command: sleep 45
+        note: turbo budget recovers
+
+  - name: Load all cores 25 pct
+    container: calibration
+    commands:
+      - type: console
+        command: stress-ng --cpu 0 --cpu-load 25 --timeout 75s -q
+        note: 25 % on all cores, from rested state
+
+  - name: Rest before 50 pct
+    container: calibration
+    commands:
+      - type: console
+        command: sleep 45
+        note: turbo budget recovers
+
+  - name: Load all cores 50 pct
+    container: calibration
+    commands:
+      - type: console
+        command: stress-ng --cpu 0 --cpu-load 50 --timeout 75s -q
+        note: 50 % on all cores, from rested state
+
+  - name: Rest before 75 pct
+    container: calibration
+    commands:
+      - type: console
+        command: sleep 45
+        note: turbo budget recovers
+
+  - name: Load all cores 75 pct
+    container: calibration
+    commands:
+      - type: console
+        command: stress-ng --cpu 0 --cpu-load 75 --timeout 75s -q
+        note: 75 % on all cores, from rested state
+
+  - name: Rest before 100 pct
+    container: calibration
+    commands:
+      - type: console
+        command: sleep 45
+        note: turbo budget recovers
+
+  - name: Load all cores 100 pct
+    container: calibration
+    commands:
+      - type: console
+        command: stress-ng --cpu 0 --cpu-load 100 --timeout 75s -q
+        note: 100 % on all cores, from rested state
+
+  - name: Rest before one core
+    container: calibration
+    commands:
+      - type: console
+        command: sleep 45
+        note: no load
+
+  - name: Load one core 100 pct
+    container: calibration
+    commands:
+      - type: console
+        command: stress-ng --cpu 1 --cpu-load 100 --timeout 75s -q
+        note: single-core boost
+
+  - name: Rest before two cores
+    container: calibration
+    commands:
+      - type: console
+        command: sleep 30
+        note: no load
+
+  - name: Load two cores 100 pct
+    container: calibration
+    commands:
+      - type: console
+        command: stress-ng --cpu 2 --cpu-load 100 --timeout 60s -q
+        note: two cores busy
+
+  - name: Rest before four cores
+    container: calibration
+    commands:
+      - type: console
+        command: sleep 30
+        note: no load
+
+  - name: Load four cores 100 pct
+    container: calibration
+    commands:
+      - type: console
+        command: stress-ng --cpu 4 --cpu-load 100 --timeout 60s -q
+        note: four cores busy
+
+  - name: Rest before bursts
+    container: calibration
+    commands:
+      - type: console
+        command: sleep 30
+        note: no load
+
+  - name: Bursts all cores 100 pct
+    container: calibration
+    commands:
+      - type: console
+        command: for i in 1 2 3 4 5; do stress-ng --cpu 0 --cpu-load 100 --timeout 10s -q; sleep 20; done
+        shell: sh
+        note: 10 s full load, 20 s pause, 5 times
+
+  - name: Bursts all cores 50 pct
+    container: calibration
+    commands:
+      - type: console
+        command: for i in 1 2 3 4 5; do stress-ng --cpu 0 --cpu-load 50 --timeout 10s -q; sleep 20; done
+        shell: sh
+        note: 10 s half load, 20 s pause, 5 times
+
+  - name: Rest before sustained
+    container: calibration
+    commands:
+      - type: console
+        command: sleep 60
+        note: no load
+
+  - name: Sustained all cores 100 pct
+    container: calibration
+    commands:
+      - type: console
+        command: stress-ng --cpu 0 --cpu-load 100 --timeout 150s -q
+        note: from rested state into the sustained power limit
+
+  - name: Idle end
+    container: calibration
+    commands:
+      - type: console
+        command: sleep 90
+        note: cool-down

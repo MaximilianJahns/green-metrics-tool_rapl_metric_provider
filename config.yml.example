@@ -377,6 +377,26 @@ sci:
 #  ignore:
 #    - example_optimization_test
 
+# KI-Modul (HTW Berlin, CASO AP3): LLM energy optimizer behind the "KI-Analyse starten" button.
+# Only used by tools/ai_agent.py. The API key is NEVER written here: name the environment variable
+# that holds it and set that variable only in the shell that starts the agent.
+#ai_optimizer:
+#  provider: anthropic                 # anthropic | openai (any OpenAI-compatible API)
+#  model: claude-sonnet-5-5
+#  api_key_env: ANTHROPIC_API_KEY
+#  # free alternative, NVIDIA NIM (OpenAI-compatible):
+#  # provider: openai
+#  # base_url: https://integrate.api.nvidia.com/v1
+#  # model: meta/llama-3.3-70b-instruct
+#  # api_key_env: NVIDIA_API_KEY
+#  # local model via Ollama (no key needed):
+#  # provider: openai
+#  # base_url: http://localhost:11434/v1
+#  # model: qwen2.5:14b
+#  language: de                        # language of the recommendations
+#  cross_file: cross_benchmark.json    # optional, adds DBMS-bench tier comparisons
+#  agent_port: 9143
+
 # In order to backfill the carbon intensity for Eco CI, Power HOG and CarbonDB we use the Elephant Carbon Service.
 # Countries that have no provider in Elephant use the yearly averages bundled in frontend/js/yearly_co2.
 elephant_url: 'https://elephant.green-coding.io'

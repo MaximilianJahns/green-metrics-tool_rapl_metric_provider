@@ -938,6 +938,94 @@ const fetchAndFillNetworkIntercepts = async (run_id) => {
     }
 }
 
+// KI-Modul (HTW Berlin, CASO AP3): richer cards for the findings of the reporter "llm-optimizer".
+// The description is stored as readable text with "  •  " separated parts (see lib/ai_optimizer.py):
+// main text, "Einsparung: .. | Konfidenz: .. | Aufwand: .. | Hebel: ..", "Beleg: a; b", "Prüfen: ..".
+const AI_COLORS = {red: '#db2828', orange: '#f2711c', yellow: '#fbbd08', green: '#21ba45', blue: '#2185d0'};
+const AI_CRIT_TEXT = {red: 'hohe Wirkung', orange: 'relevant', yellow: 'gering', green: 'bereits gut', blue: 'Info'};
+const AI_ORDER = {red: 0, orange: 1, yellow: 2, green: 3, blue: 4};
+const AI_DE = {high: 'hoch', medium: 'mittel', low: 'niedrig'};
+const AI_LEVER = {software_config: 'Softwarekonfiguration', time_place: 'Zeit & Ort', os_runtime: 'OS & Laufzeit',
+                  algorithm: 'Algorithmen', alternative_software: 'Alternative Software', sbom: 'Bibliotheken'};
+
+const aiElement = (tag, text, style, className) => {
+    const el = document.createElement(tag);
+    if (text != null) el.textContent = text;
+    if (style) el.style.cssText = style;
+    if (className) el.className = className;
+    return el;
+}
+
+const parseAIDescription = (description) => {
+    const out = {text: '', meta: {}, evidence: [], verify: null};
+    (description || '').split('  •  ').forEach((part, i) => {
+        if (i === 0) { out.text = part; return; }
+        if (part.startsWith('Beleg: ')) { out.evidence = part.slice(7).split('; '); return; }
+        if (part.startsWith('Prüfen: ')) { out.verify = part.slice(8); return; }
+        part.split(' | ').forEach(kv => {
+            const idx = kv.indexOf(': ');
+            if (idx > 0) out.meta[kv.slice(0, idx)] = kv.slice(idx + 2);
+        });
+    });
+    return out;
+}
+
+const renderAIOptimizations = (rows, container) => {
+    rows.sort((a, b) => (AI_ORDER[a[2]] ?? 9) - (AI_ORDER[b[2]] ?? 9));
+
+    const header = aiElement('h3', null, 'margin: 0.5em 0 0.8em 0', 'ui header');
+    header.appendChild(aiElement('i', null, null, 'magic icon'));
+    const hc = aiElement('div', 'KI-Empfehlungen', null, 'content');
+    hc.appendChild(aiElement('div', `${rows.length} Empfehlungen aus dem Energie-Optimierer, jede Zahl stammt aus den Messdaten dieses Runs`, null, 'sub header'));
+    header.appendChild(hc);
+    container.appendChild(header);
+
+    rows.forEach(o => {
+        const [title, label, crit, , , description, link] = o;
+        const d = parseAIDescription(description);
+        const color = AI_COLORS[crit] || AI_COLORS.blue;
+
+        const card = aiElement('div', null, `border-left: 6px solid ${color}; padding: 1em 1.2em; margin-bottom: 1em; font-size: 1.08em; line-height: 1.5`, 'ui segment');
+
+        const top = aiElement('div', null, 'display: flex; justify-content: space-between; align-items: flex-start; gap: 1em');
+        top.appendChild(aiElement('div', title, 'font-size: 1.25em; font-weight: 700'));
+        const critLabel = aiElement('div', AI_CRIT_TEXT[crit] || crit, `background: ${color}; color: white; white-space: nowrap`, 'ui label');
+        top.appendChild(critLabel);
+        card.appendChild(top);
+
+        const badges = aiElement('div', null, 'margin: 0.6em 0 0.8em 0');
+        if (d.meta['Einsparung']) badges.appendChild(aiElement('div', 'Einsparung: ' + d.meta['Einsparung'], 'font-size: 0.95em', 'ui green basic label'));
+        if (d.meta['Konfidenz']) badges.appendChild(aiElement('div', 'Konfidenz: ' + (AI_DE[d.meta['Konfidenz']] || d.meta['Konfidenz']), null, 'ui basic label'));
+        if (d.meta['Aufwand']) badges.appendChild(aiElement('div', 'Aufwand: ' + (AI_DE[d.meta['Aufwand']] || d.meta['Aufwand']), null, 'ui basic label'));
+        if (d.meta['Hebel']) badges.appendChild(aiElement('div', AI_LEVER[d.meta['Hebel']] || d.meta['Hebel'], null, 'ui basic label'));
+        card.appendChild(badges);
+
+        card.appendChild(aiElement('p', d.text, 'margin-bottom: 0.8em'));
+
+        if (d.evidence.length) {
+            const ev = aiElement('details', null, 'margin-bottom: 0.6em');
+            ev.appendChild(aiElement('summary', `Belege aus der Messung (${d.evidence.length})`, 'cursor: pointer; color: #555'));
+            const ul = aiElement('ul', null, 'margin: 0.4em 0 0 0; font-size: 0.92em; color: #444');
+            d.evidence.forEach(e => ul.appendChild(aiElement('li', e)));
+            ev.appendChild(ul);
+            card.appendChild(ev);
+        }
+        if (d.verify) {
+            const v = aiElement('div', null, 'margin: 0.4em 0 0 0', 'ui info message');
+            v.appendChild(aiElement('b', 'So prüfen: '));
+            v.appendChild(document.createTextNode(d.verify));
+            card.appendChild(v);
+        }
+        if (link && /^https?:\/\//.test(link)) {
+            const a = aiElement('a', 'Mehr dazu', 'display: inline-block; margin-top: 0.6em');
+            a.href = link; a.target = '_blank'; a.rel = 'noopener noreferrer';
+            card.appendChild(a);
+        }
+        container.appendChild(card);
+    });
+    if (rows.length) container.appendChild(aiElement('div', null, null, 'ui divider'));
+}
+
 const fetchAndFillOptimizationsData = async (run_id) => {
 
     let optimizations = null;
@@ -968,7 +1056,10 @@ const fetchAndFillOptimizationsData = async (run_id) => {
     `;
     const container = document.getElementById("optimizationsContainer");
 
-    optimizations.data.forEach(optimization => {
+    const ai_rows = optimizations.data.filter(o => o[3] === 'llm-optimizer');
+    renderAIOptimizations(ai_rows, container);
+
+    optimizations.data.filter(o => o[3] !== 'llm-optimizer').forEach(optimization => {
         let optimizationHTML = optimizationTemplate
             .replace("{{header}}", escapeString(optimization[0]))
             .replace("{{label}}", escapeString(optimization[1]))
@@ -994,6 +1085,56 @@ const fetchAndFillOptimizationsData = async (run_id) => {
     });
 
     $('#optimization_count').html(optimizations.data.length)
+}
+
+// KI-Modul (HTW Berlin, CASO AP3): "KI-Analyse starten" button for the local agent (tools/ai_agent.py).
+// The agent runs on the user's machine and holds the LLM API key; the button only appears when it answers.
+const AI_AGENT = (typeof AI_AGENT_URL !== 'undefined') ? AI_AGENT_URL : 'http://127.0.0.1:9143';
+
+const setupAIAgentButton = async (run_id) => {
+    const container = document.getElementById('optimizationsContainer');
+    if (!container) return;
+
+    let agent = null;
+    try {
+        agent = await (await fetch(AI_AGENT + '/status')).json();
+    } catch (err) {
+        console.info('KI-Agent not reachable at ' + AI_AGENT + ' (start it with: python tools/ai_agent.py)');
+        return;
+    }
+
+    const box = document.createElement('div');
+    box.className = 'ui secondary segment';
+    box.innerHTML = `<button class="ui violet button" id="ai-agent-button"><i class="magic icon"></i>KI-Analyse starten</button>
+                     <span id="ai-agent-status" style="margin-left: 1em"></span>`;
+    container.parentNode.insertBefore(box, container);
+    const button = document.getElementById('ai-agent-button');
+    const status = document.getElementById('ai-agent-status');
+
+    if (!agent.ready) {
+        button.disabled = true;
+        status.textContent = 'KI-Agent läuft, aber es ist kein API-Key gesetzt.';
+        return;
+    }
+    status.textContent = `Energie-Optimierer · ${agent.provider} · ${agent.model}`;
+
+    button.addEventListener('click', async () => {
+        button.disabled = true;
+        button.classList.add('loading');
+        status.textContent = 'Bundle wird berechnet und vom LLM ausgewertet, das dauert etwa 1-2 Minuten ...';
+        try {
+            const response = await fetch(`${AI_AGENT}/analyze/${run_id}`, {method: 'POST', headers: {'X-GMT-AI': '1'}});
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || response.status);
+            status.textContent = `${result.count} Empfehlungen in ${result.seconds} s (${result.model})`;
+            container.innerHTML = '';
+            await fetchAndFillOptimizationsData(run_id);
+        } catch (err) {
+            status.textContent = 'Fehler: ' + err.message;
+        }
+        button.classList.remove('loading');
+        button.disabled = false;
+    });
 }
 
 const fetchAndFillAIData = async (run_id) => {
@@ -1335,6 +1476,7 @@ $(document).ready( () => {
         // run all without await, as they have no blocking visuals or depended upon changes
         fetchAndFillNetworkIntercepts(run_id);
         fetchAndFillOptimizationsData(run_id);
+        setupAIAgentButton(run_id);
         fetchAndFillAIData(run_id);
         fetchAndFillWarnings(run_id);
         fetchAndFillRunData(run_id);

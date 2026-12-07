@@ -19,6 +19,7 @@ CPU utilization percent (0-100), memory bytes.
 """
 
 import argparse
+import hashlib
 import json
 import re
 import statistics
@@ -35,9 +36,11 @@ STANDARD_PHASES = ["[BASELINE]", "[INSTALLATION]", "[BOOT]", "[IDLE]", "[RUNTIME
 
 # Priority for the "primary" energy metric. Scope must be identical when comparing two runs.
 ENERGY_PRIORITY = [
-    ("psu_ac", re.compile(r"^psu_energy_ac_.*_machine$")),
+    # measured AC power at the plug; psu_energy_ac_xgboost_machine is a model estimate, not a measurement
+    ("psu_ac", re.compile(r"^psu_energy_ac_(?!xgboost).*_machine$")),
     ("psu_dc_rapl", re.compile(r"^psu_energy_dc_rapl_msr_machine$")),
     ("rapl_cpu_mem", None),  # cpu_energy_rapl_* + memory_energy_rapl_* (summed)
+    ("psu_ac_xgboost_estimate", re.compile(r"^psu_energy_ac_xgboost_machine$")),  # last resort, estimate only
 ]
 
 SPEC_KEYS = [
@@ -82,11 +85,21 @@ class Api:
         self.s = requests.Session()
         self.s.headers["User-Agent"] = "htw-caso-gmt-bundle/0.1"
 
+    def try_get(self, path, params=None):
+        """optional data: a failing endpoint (e.g. on an older local GMT) must not stop the bundle"""
+        try:
+            return self.get(path, params)
+        except Exception as exc:  # pylint: disable=broad-except
+            print(f"warning: {path} failed ({exc}); continuing without it", file=sys.stderr)
+            return None
+
     def get(self, path, params=None):
         key = re.sub(r"[^A-Za-z0-9_.-]+", "_", path.strip("/"))
         if params:
             key += "_" + re.sub(r"[^A-Za-z0-9_.-]+", "_", json.dumps(params, sort_keys=True))
-        cache = self.cache_dir / f"{key[:200]}.json"
+        if len(key) > 200:  # long Windows URIs: keep the name readable but unique
+            key = key[:160] + "_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+        cache = self.cache_dir / f"{key}.json"
         if cache.exists() and not self.refresh:
             return json.loads(cache.read_text(encoding="utf-8"))
         r = self.s.get(self.base + path, params=params, timeout=90)
@@ -665,12 +678,12 @@ def cmd_run(args):
     summary = summarize_run(run, stats)
 
     # data quality
-    warnings = api.get(f"/v1/warnings/{rid}") or []
-    reps = api.get("/v2/runs", {
+    warnings = api.try_get(f"/v1/warnings/{rid}") or []
+    reps = api.try_get("/v2/runs", {
         "uri": run.get("uri"), "uri_mode": "exact", "filename": run.get("filename"),
         "machine_id": run.get("machine_id"), "failed": False, "limit": 50,
     }) or []
-    gmt_opts = api.get(f"/v1/optimizations/{rid}") or []
+    gmt_opts = api.try_get(f"/v1/optimizations/{rid}") or []
     rep_info = repetition_analysis(api, run, summary, reps, args.max_reps) if args.max_reps > 0 else None
     noise = rep_info["effective_noise_pct"] if rep_info else NOISE_PCT
 
@@ -699,6 +712,7 @@ def cmd_run(args):
         "energy": summary,
         "gmt_existing_optimizations": [
             {"title": o[0], "label": o[1], "criticality": o[2], "reporter": o[3]} for o in gmt_opts
+            if len(o) > 3 and o[3] != "llm-optimizer"  # never feed the LLM its own earlier findings
         ],
         "energy_id": None,
     }
