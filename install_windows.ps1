@@ -431,6 +431,26 @@ function Invoke-CpuUtilizationCoreProviderBuild {
     Write-Warning "  $providerDir"
 }
 
+function New-DashboardShortcut {
+    # Desktop shortcut "GMT Dashboard": starts Docker Desktop and the GMT containers if needed and opens the dashboard
+    $starter = Join-Path $Root "start_gmt_frontend.bat"
+    $icon = Join-Path $Root "frontend\images\gmt-desktop.ico"
+    if (-not (Test-Path $starter)) {
+        Write-Warning "start_gmt_frontend.bat not found, skipping desktop shortcut."
+        return
+    }
+    $desktop = [Environment]::GetFolderPath("Desktop")
+    $shortcutPath = Join-Path $desktop "GMT Dashboard.lnk"
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut($shortcutPath)
+    $shortcut.TargetPath = $starter
+    $shortcut.WorkingDirectory = $Root
+    if (Test-Path $icon) { $shortcut.IconLocation = "$icon,0" }
+    $shortcut.Description = "Starts Docker Desktop and the Green Metrics Tool dashboard"
+    $shortcut.Save()
+    Write-Host "Created desktop shortcut: $shortcutPath"
+}
+
 function Send-TelemetryPing {
     $machineGuid = "unknown"
     try {
@@ -495,6 +515,8 @@ $activatePowerHogValue = $false
 if ($ActivatePowerHog) { $activatePowerHogValue = $true }
 elseif ($DeactivatePowerHog) { $activatePowerHogValue = $false }
 else { $activatePowerHogValue = Read-YesNo "Do you want to activate PowerHOG?" $false }
+
+$createDesktopShortcut = Read-YesNo "Do you want a desktop icon 'GMT Dashboard' that starts Docker Desktop and opens the dashboard?" $true
 
 if ([string]::IsNullOrWhiteSpace($ApiUrl)) {
     $ApiUrl = Read-Default "Please enter the desired API endpoint URL. Use port 9142 for local installs and no port for production to auto-use 80/443" "http://api.green-coding.internal:9142"
@@ -725,7 +747,19 @@ $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -RunLevel Highest
 Register-ScheduledTask -TaskName 'GreenMetricsClearFSCache' -Action $action -Settings $settings -Principal $principal -Force | Out-Null
 Write-Host "Registered scheduled task 'GreenMetricsClearFSCache' (runs as SYSTEM, no UAC prompt)"
 
+if ($createDesktopShortcut) {
+    Write-Step "Creating desktop shortcut for the dashboard"
+    try {
+        New-DashboardShortcut
+    } catch {
+        Write-Warning "Could not create the desktop shortcut: $($_.Exception.Message)"
+    }
+}
+
 Write-Host ""
 Write-Host "Successfully installed Green Metrics Tool!" -ForegroundColor Green
 Write-Host "Please remember to activate your venv when using GMT:"
 Write-Host "  .\.venv\Scripts\Activate.ps1"
+if ($createDesktopShortcut) {
+    Write-Host "Start the dashboard any time with the desktop shortcut 'GMT Dashboard' (or start_gmt_frontend.bat)."
+}
