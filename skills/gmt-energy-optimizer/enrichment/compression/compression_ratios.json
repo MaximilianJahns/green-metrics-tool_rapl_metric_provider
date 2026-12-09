@@ -1,0 +1,17 @@
+{
+  "kind": "compression_ratio",
+  "corpus": "enwik8 (first 10^8 bytes of English Wikipedia XML, as in the SEBOM scenarios)",
+  "image": "fedora:44",
+  "method": "default settings, commands as in SEBOM compression/usage_scenario-<tool>.yml; ratio = original size / compressed size",
+  "measured_at": "2026-12-08T10:09:57Z",
+  "tools": {
+    "brotli": {"package": "brotli-1.2.1-1.fc44", "sizes_bytes": {"1mb": {"original": 1048576, "compressed": 293057}, "10mb": {"original": 10485760, "compressed": 2827632}, "100mb": {"original": 100000000, "compressed": 25742001}}},
+    "bzip2": {"package": "bzip2-1.0.8-23.fc44", "sizes_bytes": {"1mb": {"original": 1048576, "compressed": 294143}, "10mb": {"original": 10485760, "compressed": 3055521}, "100mb": {"original": 100000000, "compressed": 29008758}}},
+    "gzip": {"package": "gzip-1.14-2.fc44", "sizes_bytes": {"1mb": {"original": 1048576, "compressed": 371557}, "10mb": {"original": 10485760, "compressed": 3868368}, "100mb": {"original": 100000000, "compressed": 36518335}}},
+    "lz4": {"package": "lz4-1.10.0-4.fc44", "sizes_bytes": {"1mb": {"original": 1048576, "compressed": 580332}, "10mb": {"original": 10485760, "compressed": 6063544}, "100mb": {"original": 100000000, "compressed": 57285984}}},
+    "lzip": {"package": "lzip-1.26-1.fc44", "sizes_bytes": {"1mb": {"original": 1048576, "compressed": 303652}, "10mb": {"original": 10485760, "compressed": 2856480}, "100mb": {"original": 100000000, "compressed": 26466928}}},
+    "p7zip": {"package": "7zip-standalone-26.06-1.fc44", "sizes_bytes": {"1mb": {"original": 1048576, "compressed": 304173}, "10mb": {"original": 10485760, "compressed": 2859735}, "100mb": {"original": 100000000, "compressed": 25399252}}},
+    "xz": {"package": "xz-5.8.2-2.fc44", "sizes_bytes": {"1mb": {"original": 1048576, "compressed": 302772}, "10mb": {"original": 10485760, "compressed": 2847452}, "100mb": {"original": 100000000, "compressed": 26665156}}},
+    "zstd": {"package": "zstd-1.5.7-5.fc44", "sizes_bytes": {"1mb": {"original": 1048576, "compressed": 364073}, "10mb": {"original": 10485760, "compressed": 3738015}, "100mb": {"original": 100000000, "compressed": 35445335}}}
+  }
+}

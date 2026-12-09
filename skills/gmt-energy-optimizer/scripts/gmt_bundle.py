@@ -12,6 +12,10 @@ Two stages:
                (same task measured for other software + category peer stats).
                python gmt_bundle.py run <run_id> --digest energy_id_digest.json --out bundle.json
 
+  3) category - compare all software of one Energy-ID category, no own run needed
+               python gmt_bundle.py categories --out categories.json
+               python gmt_bundle.py category "Compression Tools" --out category_compression.json
+
 All numbers the agent may quote are computed here. The LLM only interprets them.
 
 Units in the output: energy J, power W, duration s, data bytes, carbon g CO2e,
@@ -101,12 +105,18 @@ class Api:
             key = key[:160] + "_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
         cache = self.cache_dir / f"{key}.json"
         if cache.exists() and not self.refresh:
-            return json.loads(cache.read_text(encoding="utf-8"))
+            data = json.loads(cache.read_text(encoding="utf-8"))
+            if data is not None:
+                return data
+            # an empty answer is asked again: it may have been a run that was not finished yet
+            # or a proxy that blocked the request (both must not stick in the cache)
         r = self.s.get(self.base + path, params=params, timeout=90)
         time.sleep(self.pause)
+        if r.status_code == 403:
+            return None  # forbidden / blocked by a proxy: never cached
         if r.status_code == 204:
             data = None
-        elif r.status_code in (403, 404, 410, 422):
+        elif r.status_code in (404, 410, 422):
             data = None
         else:
             r.raise_for_status()
@@ -1301,6 +1311,621 @@ def cmd_cross_reanalyse(args):
     write_cross(res, args.out)
 
 
+
+# ----------------------------------------------------------------------------
+# stage 4: software category comparison (Energy ID, no own run needed)
+# ----------------------------------------------------------------------------
+
+# tags in Energy ID that describe the platform, not what the software does
+PLATFORM_TAGS = {"Linux", "macOS", "Windows", "GUI Applications", "Command Line Programs", "Network Client",
+                 "Python based"}
+CATEGORY_NOISE_PCT = NOISE_PCT  # CALIBRATE: used when a task has no repetitions
+
+
+def _work_metrics(phase_obj):
+    """custom work metrics of a phase (e.g. custom_compressed_mb) and their GMT SCI value (ugCO2e per unit)"""
+    data = (phase_obj or {}).get("data") or {}
+    out = {}
+    for m in data:
+        if not m.startswith("custom_") or m.endswith("_sci_global"):
+            continue
+        v, unit = metric_sum(phase_obj, m)
+        if v is None:
+            continue
+        sci, sci_unit = metric_sum(phase_obj, m + "_sci_global")
+        out[m[len("custom_"):]] = {"value": r(v, 4), "unit": unit,
+                                   "sci_ug_per_unit": r(sci, 1) if sci is not None else None, "sci_unit": sci_unit}
+    return out
+
+
+def _geomean(values):
+    v = [x for x in values if x and x > 0]
+    if not v:
+        return None
+    return statistics.geometric_mean(v)
+
+
+def category_list(digest):
+    cats = defaultdict(lambda: {"software": set(), "tasks": 0, "machines": set(), "per_machine": defaultdict(set)})
+    for t in digest["tasks"]:
+        for c in t["categories"]:
+            if c in PLATFORM_TAGS:
+                continue
+            cats[c]["software"].add(t["software"])
+            cats[c]["tasks"] += 1
+            cats[c]["machines"].add((t["machine_id"], t["machine"]))
+            cats[c]["per_machine"][t["machine_id"]].add(t["software"])
+    out = []
+    for c, v in cats.items():
+        out.append({"category": c, "n_software": len(v["software"]), "n_tasks": v["tasks"],
+                    "machines": [{"machine_id": m, "machine": n, "n_software": len(v["per_machine"][m])}
+                                 for m, n in sorted(v["machines"], key=lambda x: x[0] or 0)],
+                    "software": sorted(v["software"], key=str.lower)})
+    out.sort(key=lambda x: (-x["n_software"], x["category"].lower()))
+    return out
+
+
+def cmd_categories(args):
+    digest = json.loads(Path(args.digest).read_text(encoding="utf-8"))
+    out = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+           "digest_generated_at": digest.get("generated_at"), "source": digest.get("source"),
+           "categories": category_list(digest)}
+    text = json.dumps(out, indent=1, ensure_ascii=False)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"{len(out['categories'])} categories -> {args.out}", file=sys.stderr)
+    else:
+        print(text)
+
+
+def _repetition_energy(api, row, max_reps):
+    """energy of the same task phase in the newest successful runs of the same scenario on the same machine"""
+    runs = api.try_get("/v2/runs", {"uri": row["uri"], "uri_mode": "exact", "filename": row["filename"],
+                                    "machine_id": row["machine_id"], "failed": "false", "limit": 50}) or []
+    ids = [x[0] for x in runs if isinstance(x, (list, tuple)) and x][:max_reps]
+    if row["run_id"] not in ids:
+        ids = [row["run_id"]] + ids[: max_reps - 1]
+    vals = []
+    for rid in ids:
+        run = api.try_get(f"/v2/run/{rid}") or {}
+        stats = api.try_get(f"/v1/phase_stats/single/{rid}") or {}
+        try:
+            s = summarize_run(run, stats)
+        except Exception:  # pylint: disable=broad-except
+            continue
+        ph = (s.get("phases") or {}).get(row["phase"]) or {}
+        if ph.get("energy_j") is not None:
+            vals.append(ph["energy_j"])
+    return stats_of(vals)
+
+
+def _load_enrichment(path):
+    if not path or not Path(path).exists():
+        return None
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+
+def _apply_compression_ratio(out, enrich):
+    """adds compression ratio (original / compressed, hardware independent) to compression tasks and software"""
+    tools = {k.lower(): v for k, v in (enrich.get("tools") or {}).items()}
+    for t in out["tasks"]:
+        m = re.search(r"(\d+)\s*MB", t["task"], re.I)
+        size_key = f"{m.group(1)}mb" if m else "100mb"
+        for e in t["software"]:
+            tool = tools.get(e["software"].lower())
+            sz = ((tool or {}).get("sizes_bytes") or {}).get(size_key)
+            if sz and sz.get("compressed"):
+                e["compression_ratio"] = r(sz["original"] / sz["compressed"], 3)
+                e["compressed_share_pct"] = r(100 * sz["compressed"] / sz["original"], 1)
+    for s_ in out["software_summary"]:
+        tool = tools.get(s_["software"].lower())
+        sz = ((tool or {}).get("sizes_bytes") or {}).get("100mb")
+        if sz and sz.get("compressed"):
+            s_["compression_ratio_100mb"] = r(sz["original"] / sz["compressed"], 3)
+            s_["package"] = tool.get("package")
+    # Pareto front per compress task: no other tool is both cheaper and compresses better
+    for t in out["tasks"]:
+        if not t["task"].lower().startswith("compress "):
+            continue
+        cand = [e for e in t["software"] if e.get("compression_ratio") and e.get("factor_vs_median") is not None]
+        for e in cand:
+            e["pareto_optimal"] = not any(o is not e and o["energy_j"] <= e["energy_j"] and
+                                          o["compression_ratio"] >= e["compression_ratio"] and
+                                          (o["energy_j"] < e["energy_j"] or o["compression_ratio"] > e["compression_ratio"])
+                                          for o in cand)
+    out["notes"].append("compression_ratio = original / compressed size (enwik8, default settings; measured once, "
+                        "hardware independent, basis 'computed'). pareto_optimal: no other tool is both cheaper "
+                        "and compresses better in that task.")
+
+LIFECYCLE = {
+    # key: (label appended to the task name, phases summed)
+    "boot": ("Start (Boot)", ["[BOOT]"]),
+    "boot_runtime": ("Start + Benchmark", ["[BOOT]", "[RUNTIME]"]),
+    "installation": ("Installation", ["[INSTALLATION]"]),
+}
+
+
+def _lifecycle_rows(api, rows):
+    """for tasks that are a whole usage flow ([RUNTIME]): the other phases of the same runs as extra comparisons,
+    e.g. a database that boots slowly but runs efficiently (start-up cost matters for short-lived containers)"""
+    out, cache = [], {}
+    for t in rows:
+        if t.get("phase") != "[RUNTIME]" or not t.get("run_id"):
+            continue
+        rid = t["run_id"]
+        if rid not in cache:
+            run = api.try_get(f"/v2/run/{rid}") or {}
+            stats = api.try_get(f"/v1/phase_stats/single/{rid}") or {}
+            try:
+                cache[rid] = summarize_run(run, stats) if run and stats else None
+            except Exception:  # pylint: disable=broad-except
+                cache[rid] = None
+        summ = cache[rid]
+        if not summ:
+            continue
+        phases = summ["phases"]
+        for key, (label, names) in LIFECYCLE.items():
+            parts = [phases.get(n) or {} for n in names]
+            if any(ph.get("energy_j") is None or not ph.get("duration_s") for ph in parts):
+                continue
+            e = sum(ph["energy_j"] for ph in parts)
+            d = sum(ph["duration_s"] for ph in parts)
+            attrs = [ph.get("attributable_energy_j") for ph in parts]
+            row = dict(t)
+            row.update({"task": f"{t['task']} \u00b7 {label}", "phase": "+".join(names), "lifecycle": key,
+                        "base_task": t["task"], "energy_j": r(e), "duration_s": r(d), "power_w": r(e / d) if d else None,
+                        "attributable_energy_j": r(sum(attrs)) if all(a is not None for a in attrs) else None,
+                        "cpu_util_system_pct": parts[0].get("cpu_util_system_pct") if len(parts) == 1 else None})
+            out.append(row)
+        # the steps (flows) inside [RUNTIME], e.g. "Load schema and data" vs. "Run workload"
+        for name, ph in phases.items():
+            if not ph.get("is_flow") or ph.get("energy_j") is None or not ph.get("duration_s"):
+                continue
+            row = dict(t)
+            row.update({"task": f"{t['task']} \u00b7 {name}", "phase": name, "lifecycle": "flow", "base_task": t["task"],
+                        "energy_j": ph["energy_j"], "duration_s": ph["duration_s"], "power_w": ph.get("power_w"),
+                        "attributable_energy_j": ph.get("attributable_energy_j"),
+                        "cpu_util_system_pct": ph.get("cpu_util_system_pct")})
+            out.append(row)
+    # a step is only a comparison if at least two software have it (same benchmark repo -> same flow names)
+    n_sw = defaultdict(set)
+    for row in out:
+        n_sw[(row["task"], row["machine_id"])].add(row["software"])
+    return [row for row in out if row["lifecycle"] != "flow" or len(n_sw[(row["task"], row["machine_id"])]) >= 2]
+
+
+def cmd_category(args):
+    digest = json.loads(Path(args.digest).read_text(encoding="utf-8"))
+    want = args.name.strip().lower()
+    rows = [t for t in digest["tasks"] if any(c.lower() == want for c in t["categories"])]
+    if args.machine_id is not None:
+        rows = [t for t in rows if t["machine_id"] == args.machine_id]
+    rows = [t for t in rows if t.get("energy_j") is not None and t.get("duration_s")]
+    if not rows:
+        raise SystemExit(f"no Energy-ID tasks with energy data for category '{args.name}'")
+    api = Api(cache_dir_for(args), args.pause, args.refresh, args.api) if args.reps > 0 else None
+    for t in rows:
+        t.setdefault("lifecycle", "task")
+    if api is not None:
+        rows = rows + _lifecycle_rows(api, rows)
+
+    # one entry per (task, machine); a software with several scenarios for the same task is ambiguous
+    groups = defaultdict(lambda: defaultdict(list))
+    for t in rows:
+        groups[(t["task"], t["machine_id"], t["machine"], t["phase"])][t["software"]].append(t)
+    lifecycle_of = {(t["task"], t["machine_id"], t["phase"]): (t["lifecycle"], t.get("base_task", t["task"])) for t in rows}
+
+    tasks_out, per_software = [], defaultdict(lambda: {"factors": [], "attr_factors": [], "j_per_unit": {},
+                                                         "wins": 0, "tasks": 0, "scenarios": set(),
+                                                         "lc_factors": defaultdict(list)})
+    for (task, mid, mname, phase), by_sw in sorted(groups.items(), key=lambda kv: (kv[0][1] or 0, kv[0][0])):
+        lifecycle, base_task = lifecycle_of[(task, mid, phase)]
+        entries = []
+        for sw, lst in by_sw.items():
+            scen = {(x["uri"], x["filename"]) for x in lst}
+            t = sorted(lst, key=lambda x: x["run_id"])[0]
+            e = {"software": sw, "run_id": t["run_id"], "uri": t["uri"], "filename": t["filename"],
+                 "energy_j": t["energy_j"], "attributable_energy_j": t.get("attributable_energy_j"),
+                 "duration_s": t["duration_s"], "power_w": t.get("power_w"),
+                 "cpu_util_system_pct": t.get("cpu_util_system_pct"),
+                 "ambiguous": len(scen) > 1}
+            if e["attributable_energy_j"] is not None:
+                band = attr_band(e["energy_j"], e["attributable_energy_j"])
+                e["attributable_uncertainty_j"] = r(band)
+                e["attributable_within_noise"] = e["attributable_energy_j"] <= band
+                e["excess_power_w"] = r(excess_w(e["attributable_energy_j"], e["duration_s"]), 3)
+            # work metrics of exactly this phase (cached phase_stats from the digest crawl)
+            if api is not None:
+                stats = api.try_get(f"/v1/phase_stats/single/{t['run_id']}") or {}
+                pobj = ((stats.get("data") or {}).get(phase)) if isinstance(stats, dict) else None
+                work = _work_metrics(pobj)
+                if work:
+                    e["work"] = work
+                    for name, w in work.items():
+                        if w["value"]:
+                            e.setdefault("energy_per_unit", {})[name] = {
+                                "j_per_unit": r(e["energy_j"] / w["value"], 4),
+                                "attributable_j_per_unit": r(e["attributable_energy_j"] / w["value"], 4)
+                                if e["attributable_energy_j"] is not None else None,
+                                "unit": w["unit"]}
+                if args.reps > 1:
+                    e["repetitions"] = _repetition_energy(api, t, args.reps)
+            entries.append(e)
+            per_software[sw]["scenarios"].update(f"{u}/{f}" for u, f in scen)
+
+        comparable = [e for e in entries if not e["ambiguous"]]
+        cvs = [((e.get("repetitions") or {}).get("cv_pct")) for e in comparable]
+        cvs = [c for c in cvs if c is not None]
+        noise = max(2 * max(cvs), 1.0) if cvs else CATEGORY_NOISE_PCT
+        med = statistics.median([e["energy_j"] for e in comparable]) if comparable else None
+        attr_vals = [e["attributable_energy_j"] for e in comparable
+                     if e.get("attributable_energy_j") is not None and not e.get("attributable_within_noise")]
+        med_attr = statistics.median(attr_vals) if attr_vals else None
+        best = min(comparable, key=lambda e: e["energy_j"]) if len(comparable) >= 2 else None
+        for e in entries:
+            if e["ambiguous"] or len(comparable) < 2:
+                e["factor_vs_median"] = None
+                continue
+            e["factor_vs_median"] = r(e["energy_j"] / med, 3) if med else None
+            e["factor_vs_best"] = r(e["energy_j"] / best["energy_j"], 3) if best and best["energy_j"] else None
+            e["beyond_noise_vs_best"] = (e is not best and best is not None and
+                                         abs(e["energy_j"] - best["energy_j"]) / best["energy_j"] * 100 >= noise)
+            if med_attr and e.get("attributable_energy_j") is not None and not e.get("attributable_within_noise"):
+                e["attributable_factor_vs_median"] = r(e["attributable_energy_j"] / med_attr, 3)
+            ps = per_software[e["software"]]
+            if e["factor_vs_median"]:
+                ps["lc_factors"][lifecycle].append(e["factor_vs_median"])
+            if lifecycle != "task":
+                continue  # extra phase comparisons do not change the main ranking
+            ps["tasks"] += 1
+            ps["factors"].append(e["factor_vs_median"])
+            if e.get("attributable_factor_vs_median"):
+                ps["attr_factors"].append(e["attributable_factor_vs_median"])
+            if best is e:
+                ps["wins"] += 1
+            for name, epu in (e.get("energy_per_unit") or {}).items():
+                ps["j_per_unit"].setdefault(f"{task} [{name}]", epu["j_per_unit"])
+        entries.sort(key=lambda e: e["energy_j"])
+        for i, e in enumerate(x for x in entries if x.get("factor_vs_median") is not None):
+            e["rank"] = i + 1
+        tasks_out.append({"task": task, "phase": phase, "lifecycle": lifecycle, "base_task": base_task,
+                          "machine_id": mid, "machine": mname,
+                          "n_software": len(entries), "n_comparable": len(comparable),
+                          "noise_threshold_pct": r(noise, 1),
+                          "noise_source": "2 x max CV of repetitions" if cvs else "default (no repetitions)",
+                          "best_software": best["software"] if best else None, "software": entries})
+
+    summary = []
+    for sw, v in per_software.items():
+        gm = _geomean(v["factors"])
+        gma = _geomean(v["attr_factors"])
+        summary.append({"software": sw, "tasks_compared": v["tasks"], "best_in_tasks": v["wins"],
+                        "energy_factor_geomean": r(gm, 3) if gm else None,
+                        "attributable_factor_geomean": r(gma, 3) if gma else None,
+                        "lifecycle_factor_geomean": {k: r(_geomean(v), 3) for k, v in v["lc_factors"].items()
+                                                     if k not in ("task", "flow") and _geomean(v)} or None,
+                        "scenarios": sorted(v["scenarios"])})
+    summary.sort(key=lambda x: (x["energy_factor_geomean"] is None, x["energy_factor_geomean"] or 0))
+
+    machines = sorted({(t["machine_id"], t["machine"]) for t in rows}, key=lambda x: x[0] or 0)
+    shape = (digest.get("category_shape_stats") or {}).get(next(
+        (c for c in digest.get("category_shape_stats") or {} if c.lower() == want), ""), None)
+    out = {
+        "bundle_version": "0.9",
+        "kind": "category",
+        "category": next((c for t in rows for c in t["categories"] if c.lower() == want), args.name),
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "digest_generated_at": digest.get("generated_at"),
+        "source": digest.get("source"),
+        "machines": [{"machine_id": m, "machine": n} for m, n in machines],
+        "n_software": len(per_software) or len({t["software"] for t in rows}),
+        "n_tasks": len(tasks_out),
+        "repetitions_per_task": args.reps,
+        "software_summary": summary,
+        "tasks": tasks_out,
+        "category_shape_stats": shape,
+        "notes": [
+            "Only software measured with the same task name on the same machine is compared (factor_vs_median, rank).",
+            "factor_vs_median: energy / median energy of the comparable software in that task (1.0 = typical).",
+            "energy_factor_geomean: geometric mean of the factors over all compared tasks of a software.",
+            "energy_per_unit uses the scenario's own work metric (custom_* in GMT), e.g. J per MB processed.",
+            "ambiguous: one software has several scenarios with this task name on this machine -> not ranked.",
+            "lifecycle: tasks named '<task> \u00b7 Start (Boot)', '\u00b7 Start + Benchmark', '\u00b7 Installation' compare the "
+            "[BOOT], [BOOT]+[RUNTIME] and [INSTALLATION] phases of the same runs; '<task> \u00b7 <step>' (lifecycle 'flow') "
+            "compares one step inside [RUNTIME], e.g. loading data vs. running the workload. They are listed separately "
+            "(lifecycle_factor_geomean) and do not change energy_factor_geomean. Start-up cost matters when "
+            "containers are started often or run only briefly.",
+        ],
+    }
+    enrich = _load_enrichment(args.enrichment)
+    if enrich:
+        out["enrichment"] = enrich
+        if enrich.get("kind") == "compression_ratio":
+            _apply_compression_ratio(out, enrich)
+    text = json.dumps(out, indent=1, ensure_ascii=False)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"category bundle '{out['category']}': {out['n_software']} software, {len(tasks_out)} tasks -> {args.out}",
+              file=sys.stderr)
+    else:
+        print(text)
+
+# ----------------------------------------------------------------------------
+# local run vs. Energy-ID category ("compare-local")
+# ----------------------------------------------------------------------------
+
+SUSPICIOUS_FACTOR = 0.1  # CALIBRATE: < 10 % of the median energy in a task -> check the run (step failed / skipped?)
+
+SOFTWARE_ALIASES = {"pg": "postgresql", "postgres": "postgresql", "psql": "postgresql", "maria": "mariadb",
+                    "mysql": "mysql", "mssql": "mssql", "sqlserver": "mssql", "oracle": "oracle db", "db2": "db2",
+                    "redis": "redis", "valkey": "valkey", "keydb": "keydb", "dragonfly": "dragonflydb",
+                    "memcached": "memcached", "zstd": "zstd", "xz": "xz", "lz4": "lz4", "gzip": "gzip",
+                    "bzip2": "bzip2", "brotli": "brotli", "lzip": "lzip", "7z": "p7zip", "7zip": "p7zip", "p7zip": "p7zip"}
+STOP_TOKENS = {"run", "the", "and", "of", "a", "all", "workload", "benchmark", "phase", "step", "data"}
+
+
+def _tokens(text):
+    return {t for t in re.split(r"[^a-z0-9]+", (text or "").lower()) if t and t not in STOP_TOKENS}
+
+
+def _similarity(a, b):
+    ta, tb = _tokens(a), _tokens(b)
+    na, nb = {t for t in ta if t.isdigit()}, {t for t in tb if t.isdigit()}
+    if na and nb and na != nb:
+        return 0.0  # "Compress 1 MB" is not "Compress 10 MB"
+    return len(ta & tb) / len(ta | tb) if ta and tb else 0.0
+
+
+def _same_scenario(entry, filename):
+    """same scenario file (path inside the repo); the repo itself may be a fork or a local copy"""
+    if not filename or not entry.get("filename"):
+        return False
+    norm = lambda f: f.replace("\\", "/").lower().lstrip("./")  # noqa: E731
+    return norm(entry["filename"]) == norm(filename)
+
+
+def guess_reference_software(bundle, run):
+    """which Energy-ID software the local run measured: same scenario file first, then names"""
+    filename = run.get("filename") or ""
+    hits = defaultdict(int)
+    for t in bundle["tasks"]:
+        for e in t["software"]:
+            if _same_scenario(e, filename):
+                hits[e["software"]] += 1
+    if hits:
+        return max(hits, key=hits.get), "same scenario file"
+    names = {e["software"].lower(): e["software"] for t in bundle["tasks"] for e in t["software"]}
+    words = _tokens(" ".join([run.get("name") or "", filename, run.get("uri") or ""])) | \
+        {w for w in re.split(r"[^a-z0-9]+", (filename or "").lower()) if w}
+    for w in sorted(words, key=len, reverse=True):
+        cand = SOFTWARE_ALIASES.get(w, w)
+        if cand in names:
+            return names[cand], f"name ('{w}')"
+    for low, orig in names.items():
+        if low in " ".join(words):
+            return orig, "name"
+    return None, None
+
+
+def _local_phase(summary, phase):
+    """energy/duration of a phase or a '+' joined sum of phases of the local run"""
+    parts = [summary["phases"].get(p) or {} for p in phase.split("+")]
+    if any(ph.get("energy_j") is None or not ph.get("duration_s") for ph in parts):
+        return None
+    e = sum(ph["energy_j"] for ph in parts)
+    d = sum(ph["duration_s"] for ph in parts)
+    attrs = [ph.get("attributable_energy_j") for ph in parts]
+    return {"energy_j": r(e), "duration_s": r(d), "power_w": r(e / d) if d else None,
+            "attributable_energy_j": r(sum(attrs)) if all(a is not None for a in attrs) else None}
+
+
+def compare_local(bundle, run, summary, reference=None):
+    reference_reason = "given"
+    if not reference:
+        reference, reference_reason = guess_reference_software(bundle, run)
+    filename = run.get("filename") or ""
+    local_flows = [n for n, ph in summary["phases"].items() if ph.get("is_flow") and ph.get("energy_j") is not None]
+
+    # tasks the reference software has; prefer the entries of exactly the local scenario file
+    with_ref = [(t, next((e for e in t["software"] if e["software"] == reference), None)) for t in bundle["tasks"]]
+    with_ref = [(t, e) for t, e in with_ref if e is not None]
+    same_file = [(t, e) for t, e in with_ref if _same_scenario(e, filename)]
+    scenario_match = bool(same_file)
+    candidates = same_file or with_ref
+
+    matches, used_flows = [], set()
+    flow_tasks = []
+    skipped_whole = []
+    for t, e in candidates:
+        phase = t["phase"]
+        if all(p in STANDARD_PHASES for p in phase.split("+")):
+            if "[RUNTIME]" in phase.split("+"):
+                # the whole runtime is only comparable if the local run does (almost) the same steps
+                eid_steps = {t2["phase"] for t2 in bundle["tasks"]
+                             if not all(p in STANDARD_PHASES for p in t2["phase"].split("+"))
+                             and any(x["software"] == reference and x.get("run_id") == e.get("run_id") for x in t2["software"])}
+                def _covered(st):
+                    if st in local_flows or any(_similarity(st, f) > 0.5 for f in local_flows):
+                        return True
+                    role = classify_flow(st)  # e.g. "Run TPC-H" (local) vs. "Run Queries": the only workload step
+                    return (role not in ("other",)
+                            and sum(classify_flow(x) == role for x in eid_steps) == 1
+                            and sum(classify_flow(x) == role for x in local_flows) == 1)
+                covered = {st for st in eid_steps if _covered(st)}
+                if eid_steps and len(covered) < 0.8 * len(eid_steps):
+                    skipped_whole.append({"task": t["task"], "missing_local_steps": sorted(eid_steps - covered)})
+                    continue
+            loc = _local_phase(summary, phase)
+            if loc:
+                matches.append((t, e, phase, "same phase", loc))
+        else:
+            flow_tasks.append((t, e))
+    # steps: exact name, else same role (classify_flow) with the most similar name
+    for t, e in sorted(flow_tasks, key=lambda x: x[0]["phase"] in local_flows, reverse=True):
+        target = t["phase"]
+        if target in local_flows and target not in used_flows:
+            pick, how = target, "same step name"
+        else:
+            role = classify_flow(target)
+            cands = [f for f in local_flows if f not in used_flows and classify_flow(f) == role]
+            same_role_tasks = [x for x in flow_tasks if classify_flow(x[0]["phase"]) == role]
+            if not cands:
+                continue
+            best = max(cands, key=lambda f: _similarity(f, target))
+            sim = _similarity(best, target)
+            if sim == 0 and (len(cands) > 1 or len(same_role_tasks) > 1):
+                continue
+            pick, how = best, f"same role '{role}'" + (f", similar name ({sim:.2f})" if sim else "")
+        used_flows.add(pick)
+        matches.append((t, e, pick, how, _local_phase(summary, pick)))
+
+    # suspicious: far below the median of the task AND far below what this software usually needs there
+    usual = {x["software"]: x.get("energy_factor_geomean") for x in bundle.get("software_summary") or []}
+
+    def suspicious(x):
+        f = x.get("factor_vs_median")
+        if f is None or f >= SUSPICIOUS_FACTOR:
+            return False
+        g = usual.get(x["software"])
+        return g is None or f < SUSPICIOUS_FACTOR * g
+
+    out_tasks, factors = [], []
+    runtime_ref = max((e["energy_j"] or 0 for t, e, lp, how, loc in matches if t["phase"] == "[RUNTIME]"), default=None)
+    if runtime_ref is None:
+        runtime_ref = max((e["energy_j"] or 0 for t, e, lp, how, loc in matches), default=0)
+    for t, e, local_phase, how, loc in matches:
+        if not loc or not e.get("energy_j"):
+            continue
+        k = loc["energy_j"] / e["energy_j"]
+        comparable = [x for x in t["software"] if x.get("factor_vs_median") is not None]
+        alts = []
+        for x in sorted(comparable, key=lambda x: x["energy_j"]):
+            alts.append({"software": x["software"], "energy_id_energy_j": x["energy_j"],
+                         "projected_local_energy_j": r(x["energy_j"] * k),
+                         "projected_local_duration_s": r(x["duration_s"] * loc["duration_s"] / e["duration_s"])
+                         if x.get("duration_s") and e.get("duration_s") else None,
+                         "change_vs_reference_pct": r((x["energy_j"] / e["energy_j"] - 1) * 100, 1),
+                         "factor_vs_median": x.get("factor_vs_median"), "run_id": x.get("run_id"),
+                         "suspicious_low": suspicious(x),
+                         "is_reference": x["software"] == reference})
+        rank = next((i + 1 for i, a in enumerate(alts) if a["is_reference"]), None)
+        big_enough = e["energy_j"] >= 0.02 * (runtime_ref or 0)  # tiny steps (e.g. drop schema) are noisy
+        if t.get("lifecycle", "task") in ("task", "flow") and big_enough:
+            factors.append(k)
+        out_tasks.append({
+            "task": t["task"], "lifecycle": t.get("lifecycle", "task"), "base_task": t.get("base_task", t["task"]),
+            "energy_id_phase": t["phase"], "local_phase": local_phase, "match": how,
+            "local": loc, "energy_id_reference": {"energy_j": e["energy_j"], "duration_s": e["duration_s"],
+                                                  "run_id": e["run_id"], "filename": e.get("filename")},
+            "scale_factor": r(k, 4), "duration_factor": r(loc["duration_s"] / e["duration_s"], 3) if e.get("duration_s") else None,
+            "reference_rank": rank, "n_comparable": len(comparable), "noise_threshold_pct": t.get("noise_threshold_pct"),
+            "alternatives": alts})
+    # steps whose Energy-ID task has no value of the reference software: same scenario folder
+    # (e.g. benchmarks/tpcc/*), projected with the median scale factor of the direct matches
+    folder = lambda f: f.replace("\\", "/").lower().rsplit("/", 1)[0] if "/" in (f or "").replace("\\", "/") else None  # noqa: E731
+    local_folder = folder(filename)
+    k_med = statistics.median(factors) if factors else None
+    indirect = []
+    if local_folder and k_med:
+        for f in [f for f in local_flows if f not in used_flows]:
+            role = classify_flow(f)
+            best = None
+            for t in bundle["tasks"]:
+                if t.get("lifecycle") != "flow" or any(x["software"] == reference for x in t["software"]):
+                    continue
+                comparable = [x for x in t["software"] if x.get("factor_vs_median") is not None
+                              and folder(x.get("filename")) == local_folder]
+                if len(comparable) < 2:
+                    continue
+                if t["phase"] == f:
+                    sim = 2.0
+                elif classify_flow(t["phase"]) == role:
+                    sim = _similarity(f, t["phase"])
+                else:
+                    continue
+                if best is None or sim > best[0]:
+                    best = (sim, t, comparable)
+            if best is None or (best[0] == 0 and role in ("other", "setup")):
+                continue
+            sim, t, comparable = best
+            loc = _local_phase(summary, f)
+            if not loc:
+                continue
+            used_flows.add(f)
+            indirect.append({
+                "task": t["task"], "lifecycle": "flow", "base_task": t.get("base_task", t["task"]),
+                "energy_id_phase": t["phase"], "local_phase": f,
+                "match": ("same step name" if sim == 2.0 else f"same role '{role}'") + ", same scenario folder, "
+                         "reference software not measured here -> median scale factor",
+                "indirect": True, "local": loc, "energy_id_reference": None, "scale_factor": r(k_med, 4),
+                "reference_rank": None, "n_comparable": len(comparable),
+                "noise_threshold_pct": t.get("noise_threshold_pct"),
+                "alternatives": [{"software": x["software"], "energy_id_energy_j": x["energy_j"],
+                                  "projected_local_energy_j": r(x["energy_j"] * k_med),
+                                  "change_vs_local_pct": r((x["energy_j"] * k_med / loc["energy_j"] - 1) * 100, 1),
+                                  "factor_vs_median": x.get("factor_vs_median"), "run_id": x.get("run_id"),
+                                  "suspicious_low": suspicious(x),
+                                  "is_reference": False}
+                                 for x in sorted(comparable, key=lambda x: x["energy_j"])]})
+    out_tasks += indirect
+    unmatched = [f for f in local_flows if f not in used_flows]
+    k_stats = None
+    if factors:
+        k_stats = {"n": len(factors), "median": r(statistics.median(factors), 4), "min": r(min(factors), 4),
+                   "max": r(max(factors), 4),
+                   "spread": r(max(factors) / min(factors), 2) if min(factors) > 0 else None}
+    return {
+        "kind": "local_comparison", "bundle_version": "0.9",
+        "category": bundle.get("category"), "machines": bundle.get("machines"),
+        "local_run": {"run_id": run.get("id"), "name": run.get("name"), "uri": run.get("uri"), "filename": filename,
+                      "branch": run.get("branch"), "created_at": run.get("created_at"),
+                      "machine": (run.get("machine_specs") or {}).get("Cpu Info") or run.get("machine_id"),
+                      "energy_scope": summary.get("energy_scope"), "energy_metrics": summary.get("energy_metrics"),
+                      "baseline_power_w": summary.get("baseline_power_w")},
+        "energy_id_scope": "psu_ac (whole machine, measured at the plug)",
+        "reference_software": reference, "reference_reason": reference_reason, "scenario_match": scenario_match,
+        "scale_factor_stats": k_stats, "tasks": out_tasks, "unmatched_local_steps": unmatched,
+        "whole_runtime_not_compared": skipped_whole,
+        "notes": [
+            "scale_factor = local energy / Energy-ID energy of the SAME software in the same task. It contains "
+            "hardware, measurement scope (e.g. CPU-only RAPL vs. whole machine) and scenario differences together.",
+            "projected_local_energy_j = Energy-ID energy of an alternative x scale_factor: what the alternative would "
+            "roughly need on the local machine, assuming the ratios between software transfer (basis: projected).",
+            "change_vs_reference_pct comes from the Energy-ID machine only and does not depend on the local run.",
+            "A widely spread scale_factor over the tasks means the local setup differs from Energy ID (other "
+            "scenario parameters, power cap, background load): treat projections as rough.",
+            "indirect: true = the reference software has no Energy-ID value for this step; the alternatives are "
+            "projected with the median scale_factor of the direct matches and compared with the local value "
+            "(change_vs_local_pct). Much rougher than a direct match.",
+            "Steps below 2 % of the reference runtime energy are not used for scale_factor_stats (noise).",
+            "whole_runtime_not_compared: the Energy-ID run does steps the local run does not (or vice versa), so "
+            "[RUNTIME] totals are not comparable; only the single steps are.",
+            "suspicious_low: an alternative needs < 10 % of the median energy of that task and much less than it "
+            "usually needs relative to the others (energy_factor_geomean). This is more often a "
+            "failed or skipped step in the Energy-ID run than real efficiency: open the run before trusting it.",
+        ],
+    }
+
+
+def cmd_compare_local(args):
+    bundle = json.loads(Path(args.category_bundle).read_text(encoding="utf-8"))
+    api = Api(cache_dir_for(args), args.pause, args.refresh, args.api)
+    run = api.get(f"/v2/run/{args.run_id}") or {}
+    stats = api.get(f"/v1/phase_stats/single/{args.run_id}") or {}
+    if not run or not stats:
+        raise SystemExit(f"run {args.run_id} not found or without phase stats at {args.api}")
+    run.setdefault("id", args.run_id)
+    out = compare_local(bundle, run, summarize_run(run, stats), args.reference or None)
+    text = json.dumps(out, indent=1, ensure_ascii=False)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"local comparison: reference {out['reference_software']} ({out['reference_reason']}), "
+              f"{len(out['tasks'])} matched tasks -> {args.out}", file=sys.stderr)
+    else:
+        print(text)
+
+
 def resolve_run_id(rid, digest_path):
     if len(rid) >= 36 or not digest_path:
         return rid
@@ -1352,6 +1977,28 @@ def main():
     x.add_argument("--out", default="cross_benchmark.json")
     x.add_argument("--from", dest="from_file", default="", help="re-analyse an existing cross JSON without API calls")
     x.set_defaults(func=lambda a: cmd_cross_reanalyse(a) if a.from_file else cmd_cross(a))
+
+    k = sub.add_parser("categories", help="list the Energy-ID software categories (for the Energy Optimizer page)")
+    k.add_argument("--digest", default="energy_id_digest.json")
+    k.add_argument("--out", help="output file (default: stdout)")
+    k.set_defaults(func=cmd_categories)
+
+    g = sub.add_parser("category", help="compare all software of one Energy-ID category (no own run needed)")
+    g.add_argument("name", help='category name, e.g. "Compression Tools"')
+    g.add_argument("--digest", default="energy_id_digest.json")
+    g.add_argument("--machine-id", type=int, default=None, help="only this machine")
+    g.add_argument("--reps", type=int, default=1,
+                   help="runs per task for the noise estimate (1 = only the Energy-ID run, 0 = no API at all)")
+    g.add_argument("--enrichment", help="optional JSON with category specific data, e.g. compression ratios")
+    g.add_argument("--out", help="output file (default: stdout)")
+
+    lc = sub.add_parser("compare-local", help="compare a local run with an Energy-ID category bundle")
+    lc.add_argument("run_id")
+    lc.add_argument("--category-bundle", required=True, help="output of the 'category' command")
+    lc.add_argument("--reference", default="", help="Energy-ID software the local run measured (default: guess)")
+    lc.add_argument("--out", help="output file (default: stdout)")
+    lc.set_defaults(func=cmd_compare_local)
+    g.set_defaults(func=cmd_category)
 
     args = p.parse_args()
     args.func(args)

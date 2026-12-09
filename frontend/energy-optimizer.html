@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <!-- Standard Meta -->
+    <meta charset="utf-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1">
+    <link rel="shortcut icon" href="/images/favicon.ico">
+    <link rel="icon" href="/images/favicon.ico">
+    <link rel="icon" href="/images/favicon-16x16.png" sizes="16x16">
+    <link rel="icon" href="/images/favicon-32x32.png" sizes="32x32">
+    <!-- Site Properties -->
+    <title>Green Metrics Tool - Energy ID Optimizer</title>
+    <meta name="referrer" content="no-referrer-when-downgrade" />
+    <meta name="description" content="Energy ID Optimizer: compare all software of an Energy ID category and get evidence-backed recommendations" />
+    <script src="/dist/js/jquery.min.js" defer></script>
+    <script src="/dist/js/echarts.min.js" defer></script>
+    <script src="/js/helpers/config.js" defer></script>
+    <script src="/js/helpers/main.js" defer></script>
+    <script src="/js/energy-optimizer.js" defer></script>
+    <link rel="stylesheet" type="text/css" class="ui" href="/dist/css/semantic_reduced.min.css">
+    <link rel="stylesheet" type="text/css" href="/css/green-coding.css">
+    <link rel="stylesheet" type="text/css" href="/css/energy-optimizer.css">
+</head>
+<body class="preload">
+    <gmt-menu data-active-item="energy-optimizer"></gmt-menu>
+    <div class="main ui container" id="main">
+        <h1 class="ui header float left"><a id="menu-toggle" class="opened"><i class="bars bordered inverted left icon opened"></i></a> Energy ID Optimizer</h1>
+
+        <div class="ui full-width-card segment card" id="eo-intro">
+            <div class="content">
+                <div class="header">Welche Software braucht für meinen Anwendungsfall am wenigsten Energie?</div>
+                <div class="description">
+                    <p>Wähle eine Software-Kategorie aus <a href="https://www.green-coding.io/projects/energy-id/" target="_blank" rel="noopener noreferrer">Energy ID</a>.
+                    Die Seite vergleicht alle Programme dieser Kategorie, die Green Coding auf denselben Referenzmaschinen mit denselben Aufgaben gemessen hat.
+                    Eine eigene Messung ist nicht nötig. Die KI-Analyse fasst die Zahlen zu Empfehlungen je Anwendungsfall zusammen; jede Zahl darin stammt aus diesen Messdaten.</p>
+                    <div id="eo-agent" class="eo-agent"><i class="circle notch loading icon"></i> Verbinde mit dem lokalen KI-Agenten …</div>
+                </div>
+            </div>
+        </div>
+
+        <div id="eo-offline" class="ui warning message" style="display: none">
+            <div class="header">Der lokale KI-Agent läuft nicht</div>
+            <p>Die Seite holt die Energy-ID-Daten über den Agenten auf deinem Rechner. Starte ihn im GMT-Ordner (cmd):</p>
+            <pre class="eo-cmd">set OPENROUTER_API_KEY=...
+.venv\Scripts\python.exe tools\ai_agent.py</pre>
+            <p>Danach diese Seite neu laden. Der API-Key wird nur für die KI-Analyse gebraucht; der Datenvergleich funktioniert auch ohne.</p>
+        </div>
+
+        <div id="eo-controls" class="ui segment eo-controls" style="display: none">
+            <div class="ui form">
+                <div class="fields">
+                    <div class="eight wide field">
+                        <label for="eo-category">Software-Kategorie</label>
+                        <select id="eo-category" class="ui fluid selection"></select>
+                    </div>
+                    <div class="eight wide field">
+                        <label for="eo-machine">Referenzmaschine</label>
+                        <select id="eo-machine" class="ui fluid selection"></select>
+                    </div>
+                </div>
+            </div>
+            <div class="eo-controls-foot">
+                <div id="eo-software-list" class="eo-software-list"></div>
+                <span>
+                    <button class="ui basic teal button" id="eo-compare-button" style="display: none"><i class="exchange icon"></i>Mit lokalem Run vergleichen</button>
+                    <button class="ui basic teal button" id="eo-newsw-button" style="display: none"><i class="plus icon"></i>Neues Programm testen</button>
+                </span>
+            </div>
+        </div>
+
+        <div id="eo-compare" class="ui teal segment" style="display: none">
+            <div class="eo-head-row">
+                <h3 class="ui header"><i class="exchange icon"></i><div class="content">Vergleich mit einem lokalen Run
+                    <div class="sub header">Dein Run aus Runs / Repos gegen dieselbe Software in Energy ID. Andere Maschine und andere Messart: absolute Joule sind nicht vergleichbar, aber das Verhältnis zur gleichen Software macht eine grobe Hochrechnung der Alternativen auf deinen Rechner möglich.</div></div>
+                </h3>
+                <button class="ui icon basic button" id="eo-compare-close" title="Schließen"><i class="close icon"></i></button>
+            </div>
+            <div class="ui form eo-compare-form">
+                <div class="fields">
+                    <div class="ten wide field">
+                        <label for="eo-run">Lokaler Run</label>
+                        <select id="eo-run" class="ui fluid selection"></select>
+                    </div>
+                    <div class="six wide field">
+                        <label for="eo-reference">entspricht in Energy ID</label>
+                        <select id="eo-reference" class="ui fluid selection"></select>
+                    </div>
+                </div>
+            </div>
+            <div id="eo-compare-status"></div>
+            <div id="eo-compare-result" style="display: none">
+                <div id="eo-compare-summary" class="ui message eo-compare-summary"></div>
+                <div class="eo-table-wrap"><table id="eo-compare-table" class="ui very compact celled selectable table"></table></div>
+                <h4 class="ui header eo-subhead" id="eo-compare-chart-head"></h4>
+                <div id="eo-compare-chart" class="eo-chart"></div>
+                <div id="eo-compare-notes" class="eo-notes"></div>
+            </div>
+
+            <div id="eo-localrun" class="ui secondary segment eo-localrun" style="display: none">
+                <h4 class="ui header"><i class="play circle outline icon"></i><div class="content">Kein passender Run? Szenario lokal messen
+                    <div class="sub header">Startet dasselbe Szenario wie in Energy ID mit deinem lokalen GMT. Danach wird der neue Run automatisch verglichen.</div></div>
+                </h4>
+                <div id="eo-localrun-form" class="ui form">
+                    <div class="fields">
+                        <div class="nine wide field">
+                            <label for="eo-lr-scenario">Szenario aus Energy ID</label>
+                            <select id="eo-lr-scenario" class="ui fluid selection"></select>
+                        </div>
+                        <div class="seven wide field">
+                            <label for="eo-lr-source">Quelle</label>
+                            <select id="eo-lr-source" class="ui fluid selection"></select>
+                        </div>
+                    </div>
+                    <div id="eo-lr-hint" class="eo-lr-hint"></div>
+                    <button class="ui teal button" id="eo-lr-start"><i class="play icon"></i>Lokalen Run starten</button>
+                    <button class="ui basic button" id="eo-lr-settings-button" style="display: none"><i class="sliders horizontal icon"></i>Messeinstellungen</button>
+                    <span id="eo-lr-settings-badge"></span>
+                    <div id="eo-lr-settings-slot">
+                    <div id="eo-lr-settings" class="ui segment eo-lr-settings" style="display: none">
+                        <h5 class="ui header">Messfühler für Runs von dieser Seite
+                            <div class="sub header" id="eo-lr-settings-note"></div>
+                        </h5>
+                        <table class="ui very compact table" id="eo-lr-settings-table"></table>
+                        <div id="eo-lr-settings-warn"></div>
+                        <button class="ui small teal button" id="eo-lr-settings-save"><i class="save icon"></i>Speichern</button>
+                        <button class="ui small basic button" id="eo-lr-settings-reset"><i class="undo icon"></i>Zurück zur config.yml</button>
+                        <span id="eo-lr-settings-msg"></span>
+                    </div>
+                    </div>
+                </div>
+                <div id="eo-lr-progress" style="display: none">
+                    <div class="eo-lr-status">
+                        <div class="ui active small inline loader" id="eo-lr-loader"></div>
+                        <div id="eo-lr-state"></div>
+                        <button class="ui small basic red button" id="eo-lr-stop"><i class="stop icon"></i>Abbrechen</button>
+                    </div>
+                    <pre id="eo-lr-log" class="eo-lr-log"></pre>
+                </div>
+            </div>
+        </div>
+
+        <section id="eo-start" class="eo-start" style="display: none">
+            <div class="eo-hero">
+                <div class="eo-hero-text">
+                    <h2 class="eo-hero-title">Welche Software braucht für deine Aufgabe am wenigsten Energie?</h2>
+                    <p class="eo-hero-lead">Green Coding misst Programme auf identischen Referenzmaschinen mit identischen Aufgaben. Wähle eine Kategorie und sieh, wer sparsam arbeitet, wo die Energie anfällt und was ein Wechsel auf deinem Rechner bringen würde.</p>
+                    <dl class="eo-hero-facts" id="eo-hero-facts"></dl>
+                </div>
+                <div class="eo-trace-wrap" aria-hidden="true">
+                    <div class="eo-trace-labels" id="eo-trace-labels"></div>
+                    <svg class="eo-trace" id="eo-trace" viewBox="0 0 1000 150" preserveAspectRatio="none"></svg>
+                </div>
+            </div>
+            <div id="eo-start-note" class="eo-start-note"></div>
+            <h3 class="eo-index-title">Kategorien aus Energy ID</h3>
+            <div id="eo-start-tiles" class="eo-index" role="list"></div>
+        </section>
+
+        <div id="eo-newsw" class="ui teal segment" style="display: none">
+            <div class="eo-head-row">
+                <h3 class="ui header"><i class="plus icon"></i><div class="content">Neues Programm testen
+                    <div class="sub header">Ein Kompressionsprogramm, das nicht in Energy ID steht, mit genau derselben Vorlage messen wie die Cluster-Runs: gleiches Image (fedora:44), gleiche Testdaten (enwik8, 1/10/100 MB), gleiche Schritte. Ein Programm aus Energy ID läuft direkt davor als Referenz mit.</div></div>
+                </h3>
+                <button class="ui icon basic button" id="eo-newsw-close" title="Schließen"><i class="close icon"></i></button>
+            </div>
+            <div id="eo-newsw-form" class="ui form eo-newsw-form">
+                <div class="fields eo-ns-pick">
+                    <div class="nine wide field">
+                        <label for="eo-ns-pick">Programm</label>
+                        <select id="eo-ns-pick" class="ui fluid selection"></select>
+                    </div>
+                    <div class="four wide field">
+                        <label for="eo-ns-ref">verglichen mit (Energy ID)</label>
+                        <select id="eo-ns-ref" class="ui fluid selection"></select>
+                    </div>
+                    <div class="three wide field eo-ns-startfield">
+                        <button class="ui teal fluid button" id="eo-ns-start"><i class="play icon"></i>Messen</button>
+                    </div>
+                </div>
+                <div id="eo-ns-note" class="eo-ns-note"></div>
+                <details id="eo-ns-details" class="eo-ns-details">
+                    <summary id="eo-ns-details-summary">Befehle anzeigen</summary>
+                    <div class="fields">
+                        <div class="five wide field"><label for="eo-ns-name">Name</label><input id="eo-ns-name" type="text" placeholder="z. B. meintool"></div>
+                        <div class="seven wide field"><label for="eo-ns-package">Paket (dnf, Fedora 44)</label><input id="eo-ns-package" type="text" placeholder="z. B. meintool"></div>
+                        <div class="four wide field"><label for="eo-ns-ext">Dateiendung</label><input id="eo-ns-ext" type="text" placeholder="z. B. mt"></div>
+                    </div>
+                    <div class="two fields">
+                        <div class="field"><label for="eo-ns-compress">Befehl Komprimieren</label><input id="eo-ns-compress" type="text" class="eo-mono" placeholder="meintool -c {in} > {out}"></div>
+                        <div class="field"><label for="eo-ns-decompress">Befehl Entpacken</label><input id="eo-ns-decompress" type="text" class="eo-mono" placeholder="meintool -dc {in} > {out}"></div>
+                    </div>
+                    <div class="eo-lr-hint">Platzhalter: {in} = Eingabedatei, {out} = Ausgabedatei, {outdir} = Ausgabeordner (z. B. für 7za).</div>
+                </details>
+                <div class="eo-ns-settings-row">
+                    <button class="ui small basic button" id="eo-ns-settings-button" style="display: none"><i class="sliders horizontal icon"></i>Messeinstellungen</button>
+                    <span id="eo-ns-settings-badge"></span>
+                </div>
+                <div id="eo-ns-settings-slot"></div>
+                <div class="eo-lr-hint" id="eo-ns-hint"></div>
+                <span id="eo-ns-msg" class="eo-warn"></span>
+            </div>
+            <div id="eo-ns-progress" style="display: none">
+                <div class="eo-lr-status">
+                    <div class="ui active small inline loader" id="eo-ns-loader"></div>
+                    <div id="eo-ns-state"></div>
+                    <button class="ui small basic red button" id="eo-ns-stop"><i class="stop icon"></i>Abbrechen</button>
+                </div>
+                <pre id="eo-ns-log" class="eo-lr-log"></pre>
+            </div>
+            <div id="eo-ns-result" style="display: none">
+                <div id="eo-ns-summary" class="eo-ns-summary"></div>
+                <div class="eo-table-wrap"><table id="eo-ns-table" class="ui very compact celled selectable table"></table></div>
+                <div class="eo-ns-charts">
+                    <div><h4 class="ui header eo-subhead" id="eo-ns-chart-head"></h4><div id="eo-ns-chart" class="eo-chart"></div></div>
+                    <div id="eo-ns-ratio-box" style="display: none"><h4 class="ui header eo-subhead">Energie gegen Kompressionsrate (Compress 100 MB)</h4><div id="eo-ns-ratio" class="eo-chart"></div></div>
+                </div>
+                <div id="eo-ns-notes" class="eo-notes"></div>
+            </div>
+        </div>
+
+        <div id="eo-loading" class="ui segment" style="display: none">
+            <div class="ui active inline loader"></div>
+            <span id="eo-loading-text" style="margin-left: 1em">Lade Messdaten …</span>
+        </div>
+        <div id="eo-error" class="ui negative message" style="display: none"></div>
+
+        <div id="eo-result" style="display: none">
+            <div id="eo-kpis" class="ui four small statistics eo-kpis"></div>
+
+            <div class="ui segment">
+                <div class="eo-head-row">
+                    <h3 class="ui header">Gesamtvergleich
+                        <div class="sub header">Energie relativ zum Median aller Programme, gemittelt über alle Aufgaben (geometrisches Mittel). 1,0 = typisch, kleiner = sparsamer.</div>
+                    </h3>
+                    <div class="ui form" id="eo-lifecycle-box" style="display: none"><div class="field">
+                        <label for="eo-lifecycle">Bewertet wird</label>
+                        <select id="eo-lifecycle" class="ui selection"></select>
+                    </div></div>
+                </div>
+                <div id="eo-ranking-chart" class="eo-chart"></div>
+                <div id="eo-best-box" style="display: none">
+                    <h4 class="ui header eo-subhead">Bestes Programm je Aufgabe
+                        <div class="sub header" id="eo-best-sub">Wer welche Aufgabe am sparsamsten erledigt hat. Klick auf eine Zeile zeigt die Aufgabe unten im Detail.</div>
+                    </h4>
+                    <div id="eo-best-wins" class="eo-best-wins"></div>
+                    <div class="eo-table-wrap"><table id="eo-best-table" class="ui very compact selectable celled table"></table></div>
+                </div>
+            </div>
+
+            <div class="ui segment">
+                <h3 class="ui header">Je Aufgabe
+                    <div class="sub header">Gleiche Aufgabe, gleiche Maschine. Grau = Unterschied zum Besten liegt im Messrauschen.</div>
+                </h3>
+                <div class="ui form"><div class="field eo-task-field">
+                    <label for="eo-task">Aufgabe</label>
+                    <select id="eo-task" class="ui selection"></select>
+                </div></div>
+                <div id="eo-phase-box" style="display: none">
+                    <h4 class="ui header eo-subhead">Energie je Phase
+                        <div class="sub header" id="eo-phase-sub"></div>
+                    </h4>
+                    <div id="eo-phase-chart" class="eo-chart"></div>
+                    <h4 class="ui header eo-subhead" id="eo-task-chart-head">Ausgewählte Aufgabe</h4>
+                </div>
+                <div id="eo-task-chart" class="eo-chart eo-chart-small"></div>
+                <div class="eo-table-wrap"><table id="eo-task-table" class="ui very compact celled striped table"></table></div>
+            </div>
+
+            <div id="eo-tradeoff" class="ui segment" style="display: none">
+                <h3 class="ui header">Energie gegen Kompressionsrate
+                    <div class="sub header" id="eo-tradeoff-sub"></div>
+                </h3>
+                <div id="eo-tradeoff-chart" class="eo-chart"></div>
+                <div id="eo-tradeoff-missing" class="ui info message" style="display: none">
+                    <div class="header">Kompressionsrate noch nicht gemessen</div>
+                    <p>Energy ID misst nur die Energie. Wie stark ein Programm komprimiert, wird einmalig lokal ermittelt (hardware-unabhängig):
+                    <code>skills\gmt-energy-optimizer\enrichment\compression\measure_compression_ratios.bat</code>.
+                    Danach erscheinen hier Rate und Pareto-Markierung automatisch.</p>
+                </div>
+            </div>
+
+            <div class="ui segment">
+                <div class="eo-ai-head">
+                    <h3 class="ui header"><i class="magic icon"></i><div class="content">KI-Empfehlungen
+                        <div class="sub header" id="eo-ai-sub">Noch keine Analyse für diese Auswahl.</div></div>
+                    </h3>
+                    <button class="ui violet button" id="eo-ai-button"><i class="magic icon"></i>KI-Analyse starten</button>
+                </div>
+                <div id="eo-ai-status"></div>
+                <div id="eo-ai-overview" class="eo-ai-overview" style="display: none"></div>
+                <div id="eo-ai-cards"></div>
+            </div>
+
+            <div class="ui segment eo-notes">
+                <h4 class="ui header">Datenbasis</h4>
+                <div id="eo-source"></div>
+                <ul id="eo-notes"></ul>
+            </div>
+        </div>
+    </div>
+</body>
+</html>

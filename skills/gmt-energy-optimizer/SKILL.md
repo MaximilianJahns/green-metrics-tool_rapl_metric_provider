@@ -334,5 +334,55 @@ Criticality mapping (GMT colors): `red` = large share of energy with clear fix, 
 - [ ] Decide energy metric priority per machine type (PSU vs. RAPL, Windows EMI).
 - [ ] Add SBOM / purl-based library alternatives once the SBOM schema lands.
 - [ ] Add isolation-mode evidence once PR #1732 measurements exist.
-- [ ] Define comparable Energy-ID categories for the peer comparison (Step 6).
+- [x] Define comparable Energy-ID categories for the peer comparison (Step 6) → category mode, Section 8.
 - [ ] Define how agent findings are written back (`optimizations` table, reporter name).
+
+---
+
+## 8. Category mode (no own run: `"kind": "category"`)
+
+Input is a category bundle from `gmt_bundle.py category "<Energy-ID category>"`, e.g. Compression Tools.
+There is no user run; the question is **which software suits which purpose, and why**.
+
+Reading the category bundle:
+- `tasks[]`: one entry per task name and machine. Only `software` entries with `factor_vs_median` are
+  comparable (same task, same machine). `ambiguous: true` entries are not ranked — do not compare them.
+- `factor_vs_median`, `factor_vs_best`, `rank`: energy relative to the other software in that task.
+  Prefer `attributable_factor_vs_median` (baseline subtracted) when present; with
+  `attributable_within_noise: true` the software is "≈ baseline" in that task — no percentage.
+- `noise_threshold_pct`: differences smaller than this are noise. `beyond_noise_vs_best` is already applied.
+- `energy_per_unit`: energy per unit of the scenario's own work metric (e.g. J per MB). Use it when tasks
+  differ in size; it is the fair metric for "how much energy per work".
+- `software_summary[].energy_factor_geomean`: overall position over all compared tasks; use it for the
+  one-line ranking, never as a saving figure on its own.
+- `category_shape_stats`: distribution of phase shares in this category (boot, idle, runtime).
+- `tasks[].lifecycle` (bundle ≥ 0.9): `task` = the Energy-ID task itself; `installation`, `boot`,
+  `boot_runtime` = other phases of the same runs (`<task> · Installation`, `· Start (Boot)`,
+  `· Start + Benchmark`); `flow` = one step inside the runtime (`<task> · <step>`, e.g. loading data vs.
+  running the workload). `base_task` links them. `software_summary[].lifecycle_factor_geomean` gives the
+  position per phase; `energy_factor_geomean` uses only `task` entries.
+- `enrichment` (category specific, optional): e.g. `compression_ratio` per tool and task size (computed,
+  hardware independent) and `pareto_optimal` per compress task.
+
+Rules:
+- Recommend **per use case**, not one winner: derive use cases from the task structure (e.g. compress vs.
+  uncompress, small vs. large inputs, startup vs. sustained work). Put the use case into the title.
+- A cheaper tool is only a recommendation if its output is comparable. If the bundle has a quality
+  measure (e.g. `compression_ratio`), name the trade-off explicitly; recommend only `pareto_optimal` tools
+  for "best balance". Without a quality measure, say that quality was not measured.
+- Small tasks (≤ a few seconds) are often dominated by fixed start-up cost: say so when energies of very
+  different tools converge in the smallest task.
+- Lifecycle: when the ranking changes between phases (e.g. a database that installs/loads slowly but runs
+  the workload efficiently), make this its own use case: "long-running service" (workload step counts)
+  vs. "short-lived / often restarted container" (installation, boot and loading count). Name the phase
+  and its energy for both software. Installation mostly reflects image size and setup, not the software's
+  efficiency in use: say so.
+- `basis`: `energy_id` for differences between software in the same task on the same machine (state the
+  machine; values do not transfer 1:1 to other hardware), `computed` for enrichment values.
+  Configuration hints that are not measured (e.g. a non-default compression level) are `unknown`
+  with a `verify` that names the GMT run that would measure it.
+- Percentages: `estimated_saving.value` = (1 − energy_alt / energy_ref) × 100 with `target: energy`, using
+  the two concrete software of one task; give min/max over the tasks of that use case.
+- Additional output fields per finding: `"use_case"` (short text) and `"software"` (the recommended one).
+  `phase` is the task name. `evidence[].run_id` = the Energy-ID run of each compared value.
+- At most 6 findings; one blue finding for data limits (single runs, missing quality metric, one machine).

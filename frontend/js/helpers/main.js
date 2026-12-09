@@ -90,6 +90,7 @@ class GMTMenu extends HTMLElement {
             'power-hog',
             'carbondb',
             'data-analysis',
+            'energy-optimizer',
             'authentication',
             'settings',
         ]);
@@ -145,6 +146,9 @@ class GMTMenu extends HTMLElement {
         html_content += `
                 <a class="${menuItemClass('data-analysis')}" href="/data-analysis.html" aria-label="Data Analysis">
                     <b><i class="chartline icon"></i> Data Analysis</b>
+                </a>
+                <a class="${menuItemClass('energy-optimizer')}" href="/energy-optimizer.html" aria-label="Energy ID Optimizer">
+                    <b><i class="magic icon"></i> Energy ID Optimizer</b>
                 </a>
                 <a class="${menuItemClass('authentication')}" href="/authentication.html" aria-label="Authentication">
                     <b><i class="users icon"></i>Authentication</b>
